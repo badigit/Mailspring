@@ -14,6 +14,9 @@ export * from '../components/flexbox';
 
 export * from '../components/retina-img';
 export { NavRailItem, NavRailSection } from '../components/nav-rail';
+export { LocalModelSettings } from '../components/local-model-settings';
+export { setAIEnabled } from '../components/ai-enabled-switch';
+export { EnableAIPrompt } from '../components/enable-ai-prompt';
 export const SwipeContainer: typeof import('../components/swipe-container').default;
 export const FluxContainer: typeof import('../components/flux-container').default;
 export const FocusContainer: typeof import('../components/focus-container').default;
@@ -52,7 +55,15 @@ export const withSmallMeridiem: typeof import('../components/small-meridiem').de
 export const ProposeTimePopover: typeof import('../components/propose-time-popover').ProposeTimePopover;
 export const AnswerSection: typeof import('../components/answer-section').AnswerSection;
 export const rsvpActions: typeof import('../components/answer-section').rsvpActions;
+export * from '../components/text-field';
 export const TextSelect: typeof import('../components/text-select').TextSelect;
+export const ColorPicker: typeof import('../components/color-picker').ColorPicker;
+export const SettingsGroup: typeof import('../components/settings-group').SettingsGroup;
+export const SettingsRow: typeof import('../components/settings-group').SettingsRow;
+export const SettingsLinkRow: typeof import('../components/settings-group').SettingsLinkRow;
+export const SettingsAddRow: typeof import('../components/settings-group').SettingsAddRow;
+export const SettingsBackLink: typeof import('../components/settings-group').SettingsBackLink;
+export const SettingsRemoveButton: typeof import('../components/settings-group').SettingsRemoveButton;
 export const Table: typeof import('../components/table/table').default;
 export const TableRow: typeof import('../components/table/table').TableRow;
 export const TableCell: typeof import('../components/table/table').TableCell;

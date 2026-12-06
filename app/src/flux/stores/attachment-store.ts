@@ -29,11 +29,19 @@ const fileAccessibleAtPath = async (filePath) => {
 
 export type AttachmentDownloadData = null;
 
+// The most a draft's attachments may add up to, whoever attaches them.
+export const MAX_DRAFT_ATTACHMENT_BYTES = 25 * 1000000;
+
+export function totalAttachmentBytes(files: File[]) {
+  return files.reduce((total, f) => total + f.size, 0);
+}
+
 class AttachmentStore extends MailspringStore {
   _filePreviewPaths = {};
   _filesDirectory: string = path.join(AppEnv.getConfigDirPath(), 'files');
   _lastDownloadDirectory: string;
   _pendingAddsByDraft: { [headerMessageId: string]: Promise<void> } = {};
+  _failedAddCountByDraft: { [headerMessageId: string]: number } = {};
 
   constructor() {
     super();
@@ -385,18 +393,23 @@ class AttachmentStore extends MailspringStore {
       );
   }
 
-  _copyToInternalPath(originPath: string, targetPath: string) {
-    return new Promise<void>((resolve, reject) => {
-      const readStream = fs.createReadStream(originPath);
-      const writeStream = fs.createWriteStream(targetPath);
-
-      readStream.on('error', () => reject(new Error(`Could not read file at path: ${originPath}`)));
-      writeStream.on('error', () =>
-        reject(new Error(`Could not write ${path.basename(targetPath)} to files directory.`))
+  async _copyToInternalPath(originPath: string, targetPath: string) {
+    try {
+      // Copy-on-write clone on APFS, btrfs and ReFS; a plain copy elsewhere.
+      await _fs.promises.copyFile(originPath, targetPath, _fs.constants.COPYFILE_FICLONE);
+    } catch (err) {
+      const readable = await _fs.promises.access(originPath, _fs.constants.R_OK).then(
+        () => true,
+        () => false
       );
-      readStream.on('end', () => resolve());
-      readStream.pipe(writeStream);
-    });
+      // A copy that fails partway can leave a fragment behind.
+      await _fs.promises.rm(targetPath, { force: true }).catch(() => {});
+      throw new Error(
+        readable
+          ? `Could not write ${path.basename(targetPath)} to files directory.`
+          : `Could not read file at path: ${originPath}`
+      );
+    }
   }
 
   // Synchronous so a closing composer window finishes it: a draft holds only a few files.
@@ -461,7 +474,8 @@ class AttachmentStore extends MailspringStore {
   };
 
   // Adds are serialized per draft so files land on the draft in dispatch
-  // order rather than the order their copies happen to finish.
+  // order rather than the order their copies happen to finish. `filePath` may
+  // be a promise for a file that is still being written, such as a pasted image.
   _onAddAttachment = ({
     headerMessageId,
     filePath,
@@ -469,18 +483,40 @@ class AttachmentStore extends MailspringStore {
     onCreated = (file: File) => {},
   }: {
     headerMessageId: string;
-    filePath: string;
+    filePath: string | Promise<string>;
     inline?: boolean;
     onCreated?: (file: File) => void;
   }) => {
     this._assertIdPresent(headerMessageId);
+
+    // A Send waits only for the adds queued before it, so a later one would land mid-send. The
+    // composer refuses files from Send onward; this covers any other caller.
+    if (
+      DraftStore.isAwaitingAddsToSend(headerMessageId) ||
+      DraftStore.isSendingDraft(headerMessageId)
+    ) {
+      return Promise.resolve();
+    }
+
+    // The path is awaited only when this add's turn comes; until then, keep a rejection
+    // from being reported as unhandled.
+    Promise.resolve(filePath).catch(() => {});
 
     // Chain links swallow rejections so a single failed add can't poison the
     // rest of the chain for this draft.
     const previous = this._pendingAddsByDraft[headerMessageId] || Promise.resolve();
     const current = previous
       .then(() => this._addAttachmentNow({ headerMessageId, filePath, inline, onCreated }))
-      .catch((err) => AppEnv.reportError(err));
+      .catch((err) => {
+        AppEnv.reportError(err);
+        return false;
+      })
+      .then((attached) => {
+        if (!attached) {
+          this._failedAddCountByDraft[headerMessageId] =
+            (this._failedAddCountByDraft[headerMessageId] || 0) + 1;
+        }
+      });
     this._pendingAddsByDraft[headerMessageId] = current;
     current.then(() => {
       if (this._pendingAddsByDraft[headerMessageId] === current) {
@@ -490,54 +526,110 @@ class AttachmentStore extends MailspringStore {
     return current;
   };
 
+  // Public: Whether files are still being added to the draft.
+  hasPendingAdds(headerMessageId: string) {
+    return !!this._pendingAddsByDraft[headerMessageId];
+  }
+
+  // Public: Resolves once every add queued for the draft has settled, or after `timeoutMs` if one
+  // is still running (say, a copy from an unresponsive network volume): 'failed' if any of them
+  // failed while waiting (the user has been shown why).
+  async waitForPendingAdds(
+    headerMessageId: string,
+    timeoutMs: number
+  ): Promise<'attached' | 'failed' | 'timed-out'> {
+    const failedBefore = this._failedAddCountByDraft[headerMessageId] || 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const timedOut = await Promise.race([
+      Promise.resolve(this._pendingAddsByDraft[headerMessageId]).then(() => false),
+      new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(true), timeoutMs))),
+    ]);
+    clearTimeout(timer);
+    if (timedOut) {
+      return 'timed-out';
+    }
+    const failedAfter = this._failedAddCountByDraft[headerMessageId] || 0;
+    return failedAfter === failedBefore ? 'attached' : 'failed';
+  }
+
+  // Public: Writes bytes into the files directory as a new attachment named `filename`, for a
+  // caller that has already read and checked them. Adding the returned File to a draft is up to
+  // the caller.
+  async createFileForDraftFromBytes(filename: string, bytes: Buffer) {
+    const file = this._newDraftFile(filename, bytes.length, false);
+    const target = this.pathForFile(file);
+    await _fs.promises.mkdir(path.dirname(target), { recursive: true });
+    try {
+      await _fs.promises.writeFile(target, bytes);
+    } catch (err) {
+      await _fs.promises.rm(target, { force: true }).catch(() => {});
+      throw err;
+    }
+    return file;
+  }
+
+  _newDraftFile(filename: string, size: number, inline: boolean) {
+    const file = new File({
+      id: Utils.generateTempId(),
+      filename: filename,
+      size: size,
+      contentType: null,
+      messageId: null,
+      contentId: inline ? Utils.generateContentId() : null,
+    });
+    file.localFilename = file.safeDisplayName();
+    return file;
+  }
+
   // Errors are surfaced in a dialog rather than rejected so one failed file
   // never blocks the rest of the chain for the same draft.
   async _addAttachmentNow({
     headerMessageId,
-    filePath,
+    filePath: filePathOrPromise,
     inline,
     onCreated,
   }: {
     headerMessageId: string;
-    filePath: string;
+    filePath: string | Promise<string>;
     inline: boolean;
     onCreated: (file: File) => void;
-  }) {
+  }): Promise<boolean> {
     try {
+      const filePath = await filePathOrPromise;
       const filename = path.basename(filePath);
       const stats = await this._getFileStats(filePath);
-      if (stats.isDirectory()) {
+      // A FIFO or device would block or never end the copy.
+      if (!stats.isFile()) {
         throw new Error(
-          localized(`%@ is a directory. Try compressing it and attaching it again.`, filename)
+          localized(
+            `%@ can't be attached because it isn't a file. To attach a folder, compress it first.`,
+            filename
+          )
         );
-      } else if (stats.size > 25 * 1000000) {
+      } else if (stats.size > MAX_DRAFT_ATTACHMENT_BYTES) {
         throw new Error(
           localized(`%@ cannot be attached because it is larger than 25MB.`, filename)
         );
       }
+      // Adds to one draft run one at a time, so no other add lands between this check and this
+      // file's, and a file over the limit is never copied.
+      const session = await DraftStore.sessionForClientId(headerMessageId);
+      if (totalAttachmentBytes(session.draft().files) + stats.size > MAX_DRAFT_ATTACHMENT_BYTES) {
+        throw new Error(localized(`Sorry, you can't attach more than 25MB of attachments`));
+      }
 
-      const file = new File({
-        id: Utils.generateTempId(),
-        filename: filename,
-        size: stats.size,
-        contentType: null,
-        messageId: null,
-        contentId: inline ? Utils.generateContentId() : null,
-      });
-      file.localFilename = file.safeDisplayName();
-
-      await _fs.promises.mkdir(path.dirname(this.pathForFile(file)), { recursive: true });
-      await this._copyToInternalPath(filePath, this.pathForFile(file));
-
-      await this._applySessionChanges(headerMessageId, (files) => {
-        if (files.reduce((c, f) => c + f.size, 0) >= 25 * 1000000) {
-          throw new Error(localized(`Sorry, you can't attach more than 25MB of attachments`));
-        }
-        return files.concat([file]);
-      });
+      const file = this._newDraftFile(filename, stats.size, inline);
+      const target = this.pathForFile(file);
+      await _fs.promises.mkdir(path.dirname(target), { recursive: true });
+      await this._copyToInternalPath(filePath, target);
+      await this._applySessionChanges(headerMessageId, (files) => files.concat([file]));
+      // The add (and a Send waiting for it) settles after this, so the composer's inline image
+      // is in the editor when the Send goes on.
       onCreated(file);
+      return true;
     } catch (err) {
       AppEnv.showErrorDialog(err.message);
+      return false;
     }
   }
 

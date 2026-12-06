@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -5,34 +6,46 @@ import { z } from 'zod';
 import {
   AccountStore,
   AttachmentStore,
+  Calendar,
+  CalendarUtils,
   CategoryStore,
   DatabaseStore,
+  DestroyEventTask,
   Thread,
   Message,
   Contact,
+  Event,
   File,
+  Folder,
+  ICSEventHelpers,
   Label,
   DraftFactory,
   SyncbackDraftTask,
   SendDraftTask,
   SyncbackMetadataTask,
+  SyncbackEventTask,
   SendActionsStore,
   ChangeStarredTask,
   ChangeLabelsTask,
   ChangeFolderTask,
+  SyncbackCategoryTask,
   TaskFactory,
   TaskQueue,
   Actions,
   SanitizeTransformer,
   InlineStyleTransformer,
+  imapUtf7,
+  Utils,
 } from 'mailspring-exports';
 import {
   AccessCategory,
   checkAccessLevel,
   checkAccountAccess,
   checkFolderAccess,
+  isAccountAllowed,
   isFolderAllowed,
   isThreadAllowed,
+  isMessageAllowed,
   allowedMessages,
   isMessageVisible,
   getAllowedAccountIds,
@@ -40,10 +53,29 @@ import {
   mcpGrant,
 } from './mcp-access-control';
 import {
+  serializeFile,
   serializeThreadSummary,
   serializeThreadDetail,
   serializeMessageDetail,
+  serializeCalendar,
+  serializeEventOccurrence,
 } from './mcp-serializers';
+import {
+  EventOccurrence,
+  occurrenceForId,
+  occurrenceForRecurrenceId,
+  occurrencesForEvents,
+  occurrenceSlot,
+  occurrenceStartUnix,
+  occurrenceTimes,
+} from '../../main-calendar/lib/core/calendar-data-source';
+import { queueNewCalendarEvent } from '../../main-calendar/lib/core/calendar-helpers';
+import {
+  deleteOccurrences,
+  EventPropertyEdit,
+  modifyEventChange,
+  seriesMaster,
+} from '../../main-calendar/lib/core/recurring-event-actions';
 import {
   type AuditEntry,
   addAuditEntry,
@@ -52,10 +84,20 @@ import {
   getAuditLog,
   onAuditLogChanged,
 } from '../../../src/services/mail-access/audit';
+import {
+  MAX_DRAFT_ATTACHMENT_BYTES,
+  totalAttachmentBytes,
+} from '../../../src/flux/stores/attachment-store';
 import { threadQuery } from '../../../src/services/mail-access/queries';
 import { FilterError, validateFilter } from '../../../src/services/mail-access/filter';
 import { countMessages, DIMS } from '../../../src/services/mail-access/counts';
 import { currentIdentity } from '../../../src/services/mail-access/identity';
+import { fetchMissingBodies } from '../../../src/services/mail-access/bodies';
+
+const BODY_FETCH_NOTE =
+  "A body that hasn't been downloaded from the mail server yet (common for older mail) is " +
+  'fetched first, which can take several seconds; one that still could not be fetched is ' +
+  'returned as null with `bodyDownloaded: false`.';
 
 const FILTER_DESCRIPTION =
   'Structured JSON filter, an alternative to `query` that avoids search-syntax parsing. Each ' +
@@ -244,6 +286,255 @@ async function attachmentPathOnDisk(file: File): Promise<string | null> {
 function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+// ── Attaching local files to drafts (create_draft, reply_to_thread) ──────
+//
+// Mailspring must not let a client read files it couldn't read itself: an attachment can be read
+// back with get_attachment, and the draft syncs to the provider's Drafts folder. So an agent may
+// attach only a file whose SHA-256 it supplies, which it can get only by reading the file through
+// its own tools and its client's permission prompts. Until a file's hash matches, every refusal
+// reads the same and takes at least ATTACHMENT_REFUSAL_MS, longer than reading and hashing 25MB
+// takes on a typical disk, so a path's existence, type and size stay hidden too. The wait also
+// slows guessing a small file's contents one call at a time. The hash Mailspring computes is
+// never returned or logged.
+
+const ATTACHMENT_REFUSAL_MS = 500;
+
+type LocalAttachment = { path: string; sha256: string };
+
+const ATTACHMENTS_USAGE =
+  "To attach local files, pass each file's absolute path and its SHA-256, which you compute first with your own tools: `shasum -a 256 <path>` (macOS, Linux) or `Get-FileHash <path>` (Windows).";
+
+const DRAFT_ATTACHMENTS_PARAM = z
+  .array(
+    z.object({
+      path: z.string().describe('Absolute path of a local file'),
+      sha256: z
+        .string()
+        .regex(/^[0-9a-fA-F]{64}$/)
+        .describe(
+          'Hex SHA-256 of the file, e.g. from `shasum -a 256 <path>` (macOS, Linux) or `Get-FileHash <path>` (Windows)'
+        ),
+    })
+  )
+  .optional()
+  .describe(
+    "Local files to attach, up to 25MB in total. A file whose contents don't match its sha256 is refused, and so is the whole call."
+  );
+
+function attachmentRefused(filePath: string) {
+  return `Couldn't attach '${filePath}'. An attachment must be a readable regular file whose contents match the sha256 given, and a draft's attachments can't add up to more than 25MB.`;
+}
+
+// The file is read once, through one open handle, and the bytes hashed are the bytes written. A
+// path swapped for a symlink to another file after the hash check would otherwise be copied with
+// Mailspring's own access, so hashing the original and copying it later is not safe. Nothing
+// reaches the files directory unless the hash matches. Returns null if the file can't be attached.
+async function attachVerifiedFile({ path: filePath, sha256 }: LocalAttachment, maxBytes: number) {
+  const fits = (stats: fs.Stats) => stats.isFile() && stats.size <= maxBytes;
+
+  // Checked on the path first so a device or FIFO is normally never opened, and again on the
+  // handle, which is what is read. Non-blocking, so a FIFO swapped in between can't hang the open.
+  const pathStats = await fs.promises.stat(filePath).catch(() => null);
+  if (!pathStats || !fits(pathStats)) return null;
+  const handle = await fs.promises
+    .open(filePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+    .catch(() => null);
+  if (!handle) return null;
+
+  try {
+    const stats = await handle.stat();
+    if (!fits(stats)) return null;
+    // Read only the size measured, so a file still growing can't push the read past the budget.
+    const bytes = Buffer.alloc(stats.size);
+    let read = 0;
+    while (read < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, read, bytes.length - read, read);
+      if (bytesRead === 0) break;
+      read += bytesRead;
+    }
+    const contents = bytes.subarray(0, read);
+
+    const digest = crypto.createHash('sha256').update(contents).digest();
+    if (!crypto.timingSafeEqual(digest, Buffer.from(sha256, 'hex'))) return null;
+    return await AttachmentStore.createFileForDraftFromBytes(path.basename(filePath), contents);
+  } catch (err) {
+    return null;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+// Adds the files to the draft before it is first saved. One file that can't be attached fails
+// the whole call and removes the files already written, so no draft is half-built. Each file gets
+// its own audit entry, because the tool's entry is truncated long before its attachments.
+async function attachLocalFiles(
+  toolName: string,
+  draft: Message,
+  attachments: LocalAttachment[]
+): Promise<string | null> {
+  // A UNC or device path (\\host\share) is absolute too, and touching it makes Windows connect
+  // to a host the agent picked and offer it the user's NTLM credentials, before any hash check.
+  const notLocal = attachments.find((a) => !path.isAbsolute(a.path) || /^[\\/]{2}/.test(a.path));
+  if (notLocal) {
+    return `Attachment path '${notLocal.path}' must be an absolute path on this computer`;
+  }
+
+  const files: File[] = [];
+  for (const attachment of attachments) {
+    const start = Date.now();
+    const budget = MAX_DRAFT_ATTACHMENT_BYTES - totalAttachmentBytes(draft.files.concat(files));
+    const file = await attachVerifiedFile(attachment, budget);
+    addAuditEntry({
+      source: 'mcp',
+      toolName: `${toolName}: attach`,
+      params: attachment.path.slice(0, 200),
+      resultSummary: file ? 'ok' : 'refused',
+      durationMs: Date.now() - start,
+    });
+    if (!file) {
+      AttachmentStore.deleteFilesOwnedByDraft(files);
+      await delay(start + ATTACHMENT_REFUSAL_MS - Date.now());
+      return attachmentRefused(attachment.path);
+    }
+    files.push(file);
+  }
+  draft.files = draft.files.concat(files);
+  return null;
+}
+
+type CategoryKind = 'folder' | 'label';
+
+// Creating or renaming a folder is a round trip to the mail server; past this the tool
+// reports the change as pending rather than holding the agent's request open.
+const CATEGORY_TASK_TIMEOUT_MS = 30000;
+
+function capitalize(str: string) {
+  return str.charAt(0).toUpperCase() + str.slice(1);
+}
+
+// Gmail accounts organize mail with labels and every other provider with folders, the
+// same split move_to_folder and set_labels follow.
+function checkAccountCategoryKind(accountId: string, kind: CategoryKind): string | null {
+  const account = AccountStore.accountForId(accountId);
+  if (!account) return `Account '${accountId}' not found`;
+  if (account.usesLabels() === (kind === 'label')) return null;
+  return kind === 'label'
+    ? `Account '${accountId}' uses folders, not labels. Use create_folder instead.`
+    : `Account '${accountId}' is a Gmail account and uses labels, not folders. Use create_label instead.`;
+}
+
+// Renaming a parent changes the path, and so the ID, of every folder nested inside it. An
+// excluded child would come back under an ID the exclusion list doesn't contain.
+function checkNoExcludedDescendants(
+  accountId: string,
+  category: { id: string; path: string; displayName: string }
+): string | null {
+  const excludedIds = mcpGrant().excludedFolderIds[accountId] || [];
+  const nested = excludedIds
+    .map((id) => CategoryStore.byId(accountId, id))
+    .find(
+      (c) =>
+        c && /^[./\\]/.test(c.path.slice(category.path.length)) && c.path.startsWith(category.path)
+    );
+  if (!nested) return null;
+  return `Access denied: '${category.displayName}' contains a folder that is excluded from MCP access, so it can't be renamed.`;
+}
+
+async function runCategoryTask(accountId: string, task: SyncbackCategoryTask) {
+  Actions.queueTask(task);
+  const finished = await Promise.race([
+    TaskQueue.waitForPerformRemote(task),
+    delay(CATEGORY_TASK_TIMEOUT_MS).then(() => null),
+  ]);
+  if (!finished) {
+    return textResult({
+      status: 'pending',
+      message: 'The mail server has not confirmed the change yet. Check list_folders shortly.',
+    });
+  }
+  if (!finished.created) {
+    const reason = finished.error ? `: ${JSON.stringify(finished.error)}` : '';
+    return errorResult(`The mail server refused the change${reason}`);
+  }
+  const { id, path } = finished.created;
+  const name = CategoryStore.byId(accountId, id)?.displayName || imapUtf7.decode(path);
+  return textResult({ id, name, path });
+}
+
+// ── Calendar helpers ──────────────────────────────────────────────────────
+
+// Bounds a list_events call the way Views bound theirs (views/lib/bridge/events.ts): expanding
+// a daily series over decades would stall the window and swamp the agent's context.
+const MAX_EVENT_RANGE_DAYS = 400;
+
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * `new Date('2026-12-17')` is UTC midnight, the previous evening west of Greenwich. A date
+ * without a time means that day in the user's zone, as the calendar reads it.
+ */
+function parseDateInput(value: string): Date | null {
+  const date = new Date(DATE_ONLY.test(value) ? `${value}T00:00` : value);
+  return isNaN(date.getTime()) ? null : date;
+}
+
+/** A calendar on an account MCP may see; a hidden one reads as missing, as excluded mail does. */
+async function findAllowedCalendar(calendarId: string): Promise<Calendar | null> {
+  const calendar = await DatabaseStore.find<Calendar>(Calendar, calendarId);
+  return calendar && isAccountAllowed(calendar.accountId) ? calendar : null;
+}
+
+const notNull = <T>(value: T | null): value is T => value !== null;
+
+/** Anyone besides the organizer on any VEVENT of a calendar object, whom a change would email. */
+function icsHasGuests(ics: string): boolean {
+  const { root } = CalendarUtils.parseICSString(ics);
+  const vevents = root.name === 'vevent' ? [root] : root.getAllSubcomponents('vevent');
+  const email = (value: unknown) => CalendarUtils.emailFromParticipantURI(String(value || ''));
+  return vevents.some((vevent) => {
+    const organizer = email(vevent.getFirstPropertyValue('organizer'));
+    return vevent
+      .getAllProperties('attendee')
+      .some((a) => !organizer || !Utils.emailIsEquivalent(email(a.getFirstValue()), organizer));
+  });
+}
+
+interface WritableOccurrence {
+  /** The stored event the id names: a one-off, a series' master, or an exception row. */
+  row: Event;
+  /** The series' master, which holds every occurrence; the row itself for a one-off. */
+  master: Event;
+  occurrence: EventOccurrence;
+  isSeries: boolean;
+}
+
+/**
+ * The event behind an occurrence id, if MCP may change it: on a visible, writable calendar, and
+ * with nobody else on any of its occurrences. A change to an event with guests emails them (an
+ * update, a cancellation or, on a guest's copy, a reply), and these tools never send mail. Every
+ * occurrence counts, whatever the scope: even cancelling one rewrites the master.
+ */
+async function findWritableOccurrence(id: string): Promise<WritableOccurrence | string> {
+  const row = await DatabaseStore.find<Event>(Event, CalendarUtils.parseOccurrenceId(id).eventId);
+  const calendar = row && (await findAllowedCalendar(row.calendarId));
+  const occurrence = calendar && occurrenceForId(row, id);
+  if (!calendar || !occurrence) return `Event '${id}' not found`;
+  if (calendar.readOnly) return `Calendar '${calendar.name}' is read-only`;
+  const master = await seriesMaster(row);
+  if (!master) return `The series of event '${id}' was not found`;
+  if (icsHasGuests(master.ics) || icsHasGuests(row.ics)) {
+    return 'This event has guests, and changing it would email them. Change it in Mailspring instead.';
+  }
+  const isSeries = row.isRecurrenceException() || ICSEventHelpers.isRecurringEvent(row.ics);
+  return { row, master, occurrence, isSeries };
+}
+
+const SCOPE_DESCRIPTION =
+  "'occurrence' for only the one `id` names, 'series' for every occurrence of a recurring event. A one-off event has one occurrence, so either names it.";
+
+/** Midnight of the day an instant falls on, where an all-day occurrence starts. */
+const dayStart = (unix: number) => new Date(unix * 1000).setHours(0, 0, 0, 0) / 1000;
 
 export type { AuditEntry };
 export { getAuditLog, clearAuditLog, onAuditLogChanged };
@@ -568,7 +859,7 @@ export function registerTools(server: McpServer) {
   defineTool(
     server,
     'get_thread',
-    "Get a thread with all its messages, full body content, and attachment metadata (each message's `files` array; retrieve one with get_attachment)",
+    `Get a thread with all its messages, full body content, and attachment metadata (each message's \`files\` array; retrieve one with get_attachment). ${BODY_FETCH_NOTE}`,
     { threadId: z.string().describe('The thread ID') },
     'read',
     async ({ threadId }) => {
@@ -581,8 +872,10 @@ export function registerTools(server: McpServer) {
       const messages = await DatabaseStore.findAll<Message>(Message, { threadId })
         .include(Message.attributes.body)
         .order(Message.attributes.date.ascending());
+      // Filtered first so bodies are only requested for messages the caller can see.
+      const allowed = await fetchMissingBodies(messages.filter((m) => isMessageAllowed(m)));
 
-      const result = serializeThreadDetail(thread, messages);
+      const result = serializeThreadDetail(thread, allowed);
       if (!result) return errorResult(`Thread '${threadId}' not found`);
       return textResult(result);
     }
@@ -591,7 +884,7 @@ export function registerTools(server: McpServer) {
   defineTool(
     server,
     'get_message',
-    'Get a single message with full body content and attachment metadata (`files` array; retrieve one with get_attachment)',
+    `Get a single message with full body content and attachment metadata (\`files\` array; retrieve one with get_attachment). ${BODY_FETCH_NOTE}`,
     { messageId: z.string().describe('The message ID') },
     'read',
     async ({ messageId }) => {
@@ -602,7 +895,8 @@ export function registerTools(server: McpServer) {
         return errorResult(`Message '${messageId}' not found`);
       }
 
-      const result = serializeMessageDetail(message);
+      const [withBody] = await fetchMissingBodies([message]);
+      const result = serializeMessageDetail(withBody);
       if (!result) return errorResult(`Message '${messageId}' not found`);
       return textResult(result);
     }
@@ -982,7 +1276,7 @@ export function registerTools(server: McpServer) {
   defineTool(
     server,
     'create_draft',
-    'Create a new email draft (does not send it)',
+    `Create a new email draft (does not send it). ${ATTACHMENTS_USAGE}`,
     {
       to: z
         .array(z.object({ name: z.string().optional(), email: z.string() }))
@@ -1001,9 +1295,16 @@ export function registerTools(server: McpServer) {
         .string()
         .optional()
         .describe('Account ID to send from (uses default if omitted)'),
+      attachments: DRAFT_ATTACHMENTS_PARAM,
     },
-    'draft',
-    async ({ to, cc, bcc, subject, body, accountId }) => {
+    'write',
+    async ({ to, cc, bcc, subject, body, accountId, attachments }) => {
+      // createDraft falls back to the default account for an unknown id, which would send
+      // from an account the agent didn't ask for.
+      if (accountId && !AccountStore.accountForId(accountId)) {
+        return errorResult(`Account '${accountId}' not found`);
+      }
+
       // Decided once and pinned on the draft, so the await below can't race createDraft's
       // own check of the Alt key.
       const html = DraftFactory.useHTML();
@@ -1027,6 +1328,11 @@ export function registerTools(server: McpServer) {
       const accountErr = checkAccountAccess(draft.accountId);
       if (accountErr) return errorResult(accountErr);
 
+      if (attachments) {
+        const attachErr = await attachLocalFiles('create_draft', draft, attachments);
+        if (attachErr) return errorResult(attachErr);
+      }
+
       draft.pristine = false;
       const task = new SyncbackDraftTask({ draft });
       Actions.queueTask(task);
@@ -1036,6 +1342,7 @@ export function registerTools(server: McpServer) {
         headerMessageId: draft.headerMessageId,
         accountId: draft.accountId,
         subject: draft.subject,
+        files: draft.files.map(serializeFile),
       });
     }
   );
@@ -1043,7 +1350,7 @@ export function registerTools(server: McpServer) {
   defineTool(
     server,
     'reply_to_thread',
-    'Create a reply draft to the latest message in a thread',
+    `Create a reply draft to the latest message in a thread. ${ATTACHMENTS_USAGE}`,
     {
       threadId: z.string().describe('Thread ID to reply to'),
       body: z.string().describe('Reply body (HTML)'),
@@ -1052,9 +1359,10 @@ export function registerTools(server: McpServer) {
         .optional()
         .default('reply')
         .describe('Reply type (default: reply)'),
+      attachments: DRAFT_ATTACHMENTS_PARAM,
     },
-    'draft',
-    async ({ threadId, body, type }) => {
+    'write',
+    async ({ threadId, body, type, attachments }) => {
       const thread = await DatabaseStore.find<Thread>(Thread, threadId);
       if (!thread || !isThreadAllowed(thread)) return errorResult(`Thread '${threadId}' not found`);
 
@@ -1073,6 +1381,11 @@ export function registerTools(server: McpServer) {
       draft.body = `${reply}\n\n${draft.body}`;
       draft.pristine = false;
 
+      if (attachments) {
+        const attachErr = await attachLocalFiles('reply_to_thread', draft, attachments);
+        if (attachErr) return errorResult(attachErr);
+      }
+
       const task = new SyncbackDraftTask({ draft });
       Actions.queueTask(task);
       await TaskQueue.waitForPerformLocal(task);
@@ -1081,6 +1394,7 @@ export function registerTools(server: McpServer) {
         headerMessageId: draft.headerMessageId,
         accountId: draft.accountId,
         threadId: draft.threadId,
+        files: draft.files.map(serializeFile),
       });
     }
   );
@@ -1248,6 +1562,67 @@ export function registerTools(server: McpServer) {
     }
   );
 
+  // ── Folder & Label Tools ──
+
+  for (const kind of ['folder', 'label'] as CategoryKind[]) {
+    const other = kind === 'folder' ? 'label' : 'folder';
+    const accounts = kind === 'folder' ? 'non-Gmail accounts' : 'Gmail accounts';
+
+    defineTool(
+      server,
+      `create_${kind}`,
+      `Create a ${kind} on one of the ${accounts} (use create_${other} for the others). Separate nested ${kind}s with "/", e.g. "Receipts/2024". Returns the new ${kind}'s ID once the mail server has created it.`,
+      {
+        accountId: z.string().describe('The account to create it in'),
+        name: z.string().min(1).describe(`Name of the ${kind}, with "/" between nested levels`),
+      },
+      'write',
+      async ({ accountId, name }) => {
+        const err = checkAccountAccess(accountId) || checkAccountCategoryKind(accountId, kind);
+        if (err) return errorResult(err);
+        return runCategoryTask(accountId, SyncbackCategoryTask.forCreating({ name, accountId }));
+      }
+    );
+
+    defineTool(
+      server,
+      `rename_${kind}`,
+      `Rename a user-created ${kind}; standard ${kind}s like Inbox or Sent can't be renamed. \`name\` is the new full name, with "/" between nested levels, so it can also move the ${kind} under a different parent.`,
+      {
+        accountId: z.string().describe('The account the ' + kind + ' belongs to'),
+        [`${kind}Id`]: z.string().describe(`ID of the ${kind} to rename, from list_folders`),
+        name: z.string().min(1).describe(`New full name, with "/" between nested levels`),
+      },
+      'write',
+      async (args) => {
+        const { accountId, name } = args;
+        const categoryId: string = args[`${kind}Id`];
+        const err = checkFolderAccess(accountId, categoryId);
+        if (err) return errorResult(err);
+
+        const category = CategoryStore.byId(accountId, categoryId);
+        const Klass = kind === 'folder' ? Folder : Label;
+        if (!(category instanceof Klass)) {
+          return errorResult(
+            `${capitalize(kind)} '${categoryId}' not found in account '${accountId}'`
+          );
+        }
+        if (!category.isUserCategory()) {
+          return errorResult(
+            `'${category.displayName}' is a standard ${kind} and can't be renamed.`
+          );
+        }
+        const nestedErr = checkNoExcludedDescendants(accountId, category);
+        if (nestedErr) return errorResult(nestedErr);
+
+        return runCategoryTask(
+          accountId,
+          SyncbackCategoryTask.forRenaming({ accountId, path: category.path, newName: name })
+        );
+      }
+    );
+  }
+
   // ── Send Tool ──
 
   defineTool(
@@ -1398,6 +1773,253 @@ export function registerTools(server: McpServer) {
         }));
 
       return textResult(results);
+    }
+  );
+  // ── Calendar Tools ──
+  // The calendar writes take no guests and refuse events that have them, so they never email
+  // anyone. They count as writes, except delete_event: destroying an event can't be undone.
+
+  defineTool(
+    server,
+    'list_calendars',
+    'List calendars. Each entry has the calendar `id` to pass to list_events and create_event, its `name`, the `accountId` it syncs through, and `readOnly` (events cannot be created on a read-only calendar, such as a subscribed holiday calendar).',
+    { accountId: z.string().optional().describe('Restrict to a single account') },
+    'read',
+    async ({ accountId }) => {
+      if (accountId) {
+        const err = checkAccountAccess(accountId);
+        if (err) return errorResult(err);
+      }
+      const query = DatabaseStore.findAll<Calendar>(Calendar);
+      const calendars = await (accountId ? query.where({ accountId }) : query);
+      return textResult(calendars.map(serializeCalendar).filter(notNull));
+    }
+  );
+
+  defineTool(
+    server,
+    'list_events',
+    `List the events on a calendar between two dates, with recurring events expanded into one entry per occurrence. Timed events have \`start\`/\`end\` in ISO 8601 with the user's UTC offset; all-day events have dates (YYYY-MM-DD) and an exclusive \`end\`, the day after the last day. \`id\` names one occurrence; \`eventId\` is the stored event (the whole series for a recurring one). The range can span at most ${MAX_EVENT_RANGE_DAYS} days.`,
+    {
+      calendarId: z.string().describe('Calendar ID from list_calendars'),
+      start: z
+        .string()
+        .describe(
+          "Start of the range: an ISO 8601 date-time, or a date (YYYY-MM-DD) meaning that day's start in the user's time zone"
+        ),
+      end: z.string().describe('End of the range (exclusive), in the same forms as `start`'),
+    },
+    'read',
+    async ({ calendarId, start, end }) => {
+      const calendar = await findAllowedCalendar(calendarId);
+      if (!calendar) return errorResult(`Calendar '${calendarId}' not found`);
+
+      const startDate = parseDateInput(start);
+      const endDate = parseDateInput(end);
+      if (!startDate || !endDate) return errorResult('start and end must be ISO 8601 dates');
+      const startUnix = Math.floor(startDate.getTime() / 1000);
+      const endUnix = Math.floor(endDate.getTime() / 1000);
+      if (endUnix <= startUnix) return errorResult('end must be after start');
+      if (endUnix - startUnix > MAX_EVENT_RANGE_DAYS * 86400) {
+        return errorResult(`The range can span at most ${MAX_EVENT_RANGE_DAYS} days`);
+      }
+
+      const rows = await DatabaseStore.findAll<Event>(Event)
+        .where(CalendarUtils.eventsInRangeMatcher(startUnix, endUnix))
+        .where({ calendarId: calendar.id });
+      const occurrences = occurrencesForEvents(rows, { startUnix, endUnix }).sort(
+        (a, b) => occurrenceStartUnix(a) - occurrenceStartUnix(b)
+      );
+      return textResult(occurrences.map(serializeEventOccurrence).filter(notNull));
+    }
+  );
+
+  defineTool(
+    server,
+    'create_event',
+    "Create an event on a calendar, as the calendar's New Event does: a timed event gets an alert 10 minutes before, an all-day event gets none (on Google this overrides the calendar's default reminders). It has no guests, so no invitations are sent. Give `start` and `end` as ISO 8601 date-times for a timed event (without an offset they are read in the user's time zone), or as dates (YYYY-MM-DD) for an all-day event, whose `end` is exclusive: the day after the last day (an `end` equal to `start` also makes a one-day event).",
+    {
+      calendarId: z.string().describe('Calendar ID from list_calendars; it must not be read-only'),
+      title: z.string().min(1).describe('Event title'),
+      start: z.string().describe('Start: an ISO 8601 date-time, or a date for an all-day event'),
+      end: z.string().describe('End: an ISO 8601 date-time, or a date for an all-day event'),
+      description: z.string().optional().describe('Event notes'),
+      location: z.string().optional().describe('Event location'),
+      isAllDay: z
+        .boolean()
+        .optional()
+        .describe('Whether the event is all-day (default: true when start and end are dates)'),
+    },
+    'write',
+    async ({ calendarId, title, start, end, description, location, isAllDay: allDay }) => {
+      const calendar = await findAllowedCalendar(calendarId);
+      if (!calendar) return errorResult(`Calendar '${calendarId}' not found`);
+      if (calendar.readOnly) {
+        return errorResult(`Calendar '${calendar.name}' is read-only, so events can't be added`);
+      }
+
+      const startDate = parseDateInput(start);
+      const endDate = parseDateInput(end);
+      if (!startDate || !endDate) return errorResult('start and end must be ISO 8601 dates');
+      const isAllDay = allDay ?? (DATE_ONLY.test(start) && DATE_ONLY.test(end));
+      // An all-day end equal to its start is read as that one day (ics-event-helpers
+      // createAllDayEndTime); a timed event needs some length.
+      if (isAllDay ? endDate < startDate : endDate <= startDate) {
+        return errorResult('end must be after start');
+      }
+
+      const { event, task } = queueNewCalendarEvent({
+        summary: title,
+        start: startDate,
+        end: endDate,
+        isAllDay,
+        calendarId: calendar.id,
+        accountId: calendar.accountId,
+        description,
+        location,
+      });
+      // The sync engine gives a new event its id while running the task locally, and writes
+      // it back onto the task (Mailspring-Sync TaskProcessor::performLocalSyncbackEvent).
+      const performed = await TaskQueue.waitForPerformLocal(task);
+      if (performed.error) {
+        return errorResult(`The event could not be created: ${JSON.stringify(performed.error)}`);
+      }
+      event.id = performed.event?.id;
+
+      const [created] = occurrencesForEvents([event], {
+        startUnix: event.recurrenceStart,
+        endUnix: Math.max(event.recurrenceEnd, event.recurrenceStart + 1),
+      });
+      return textResult({ ...serializeEventOccurrence(created), icsuid: event.icsuid });
+    }
+  );
+
+  defineTool(
+    server,
+    'update_event',
+    "Change an event's title, times, notes or location, as editing it in the calendar does, and return the changed occurrence. `id` is an occurrence `id` from list_events. Give only what changes; new times take the same forms as create_event, and a new `start` alone keeps the duration. For a recurring event, `scope` picks one occurrence or the whole series; new times for the series move every occurrence by as much as this one moves. Events with guests are refused, since changing them would email the guests.",
+    {
+      id: z.string().describe('Occurrence ID from list_events'),
+      scope: z.enum(['occurrence', 'series']).describe(SCOPE_DESCRIPTION),
+      title: z.string().min(1).optional().describe('New title'),
+      start: z.string().optional().describe('New start: an ISO 8601 date-time, or a date'),
+      end: z.string().optional().describe('New end: an ISO 8601 date-time, or a date (exclusive)'),
+      description: z.string().optional().describe('New notes ("" clears them)'),
+      location: z.string().optional().describe('New location ("" clears it)'),
+      isAllDay: z
+        .boolean()
+        .optional()
+        .describe('Whether the event is all-day (default: true when the new times are dates)'),
+    },
+    'write',
+    async ({ id, scope, title, start, end, description, location, isAllDay: allDay }) => {
+      const found = await findWritableOccurrence(id);
+      if (typeof found === 'string') return errorResult(found);
+      const { row, master, occurrence, isSeries } = found;
+      const toSeries = isSeries && scope === 'series';
+
+      const edits: EventPropertyEdit[] = [];
+      if (title !== undefined) edits.push({ property: 'summary', value: title });
+      if (description !== undefined) edits.push({ property: 'description', value: description });
+      if (location !== undefined) edits.push({ property: 'location', value: location });
+
+      let times: ReturnType<typeof occurrenceTimes> | undefined;
+      if (start !== undefined || end !== undefined || allDay !== undefined) {
+        // The series' times are written from its master, which places this occurrence at its
+        // slot when the occurrence was moved as a row of its own.
+        if (toSeries && row !== master) {
+          return errorResult(
+            "This occurrence was moved on its own, so the series' times can't be set from it. Use the id of an occurrence that wasn't moved."
+          );
+        }
+        const current = occurrenceTimes(occurrence);
+        const startDate =
+          start === undefined ? new Date(current.start * 1000) : parseDateInput(start);
+        const endDate =
+          end !== undefined
+            ? parseDateInput(end)
+            : startDate && new Date(startDate.getTime() + (current.end - current.start) * 1000);
+        if (!startDate || !endDate) return errorResult('start and end must be ISO 8601 dates');
+        const given = [start, end].filter((v) => v !== undefined);
+        const isAllDay =
+          allDay ?? (given.length ? given.every((v) => DATE_ONLY.test(v)) : current.isAllDay);
+        if (isAllDay ? endDate < startDate : endDate <= startDate) {
+          return errorResult('end must be after start');
+        }
+        times = {
+          start: Math.floor(startDate.getTime() / 1000),
+          end: Math.floor(endDate.getTime() / 1000),
+          isAllDay,
+        };
+      }
+      if (!edits.length && !times) return errorResult('Nothing to change');
+
+      const target = toSeries ? master : row;
+      const slot = isSeries ? occurrenceSlot(occurrence) : undefined;
+      const unmoved = toSeries ? occurrenceForRecurrenceId([master], slot) : occurrence;
+      const task = modifyEventChange(
+        target,
+        { times, edits, slot },
+        toSeries ? 'all-occurrences' : 'this-occurrence'
+      );
+      const performed = await TaskQueue.waitForPerformLocal(task);
+      if (performed.error) {
+        return errorResult(`The event could not be changed: ${JSON.stringify(performed.error)}`);
+      }
+
+      let updated: EventOccurrence | undefined;
+      if (target.isRecurrenceException() || !isSeries) {
+        updated = occurrenceForId(target, target.id);
+      } else {
+        // A moved occurrence keeps its own times when its series moves, and only its slot goes
+        // along, so it is looked up by slot when nothing starts where the new times put it.
+        const from = occurrenceStartUnix(unmoved ?? occurrence);
+        const landed = !times ? from : times.isAllDay ? dayStart(times.start) : times.start;
+        updated =
+          occurrenceForId(target, CalendarUtils.occurrenceId(target.id, landed)) ??
+          occurrenceForRecurrenceId([target], toSeries ? slot + landed - from : slot);
+      }
+      if (!updated) {
+        return errorResult(`Event '${id}' was changed, but list_events must be used to read it`);
+      }
+      return textResult(serializeEventOccurrence(updated));
+    }
+  );
+
+  defineTool(
+    server,
+    'delete_event',
+    "Delete an event, as the calendar's Delete does. `id` is an occurrence `id` from list_events. For a recurring event, `scope` picks one occurrence (which can be undone in Mailspring) or the whole series. Deleting a one-off event or a series can't be undone, so this tool needs Full Access. Events with guests are refused, since deleting them would email the guests.",
+    {
+      id: z.string().describe('Occurrence ID from list_events'),
+      scope: z.enum(['occurrence', 'series']).describe(SCOPE_DESCRIPTION),
+    },
+    'send',
+    async ({ id, scope }) => {
+      const found = await findWritableOccurrence(id);
+      if (typeof found === 'string') return errorResult(found);
+      const { row, master, occurrence, isSeries } = found;
+
+      // One occurrence is cancelled on its master, a moved one too: its row and the master
+      // share one resource on the server, so destroying the row would take the series.
+      const onlyOccurrence = isSeries && scope === 'occurrence';
+      let task: SyncbackEventTask | DestroyEventTask | null;
+      if (onlyOccurrence) {
+        task = deleteOccurrences(master, [{ occurrence, event: row }]);
+        if (!task) return errorResult(`Event '${id}' was not found in its series`);
+      } else {
+        task = DestroyEventTask.forRemoving({ events: [master] });
+        Actions.queueTask(task);
+      }
+      const performed = await TaskQueue.waitForPerformLocal(task);
+      if (performed.error) {
+        return errorResult(`The event could not be deleted: ${JSON.stringify(performed.error)}`);
+      }
+      return textResult({
+        deleted: onlyOccurrence ? 'occurrence' : isSeries ? 'series' : 'event',
+        id,
+        eventId: master.id,
+      });
     }
   );
 }

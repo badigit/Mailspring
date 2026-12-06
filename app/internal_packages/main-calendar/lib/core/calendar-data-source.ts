@@ -13,6 +13,7 @@ import {
   AccountStore,
   Calendar,
   Utils,
+  ICSParticipant,
 } from 'mailspring-exports';
 
 /** Participation status values from iCalendar spec */
@@ -26,6 +27,7 @@ export interface EventAttendee {
   email: string;
   name?: string | null;
   partstat?: ParticipationStatus;
+  role?: ICSParticipant['role'];
 }
 
 type ICAL = typeof import('ical.js').default;
@@ -163,6 +165,8 @@ interface OccurrenceBase {
   isAwaitingMyResponse?: boolean;
   /** An invitation we declined, drawn like a cancelled event. Exchange removes these itself. */
   isDeclined?: boolean;
+  /** We organize it and a required guest declined: drawn like a Maybe. */
+  hasRequiredDecline?: boolean;
   /**
    * True when this account organizes the event, or nobody does, or its ORGANIZER is the address
    * of the calendar it sits on and the server says that calendar is ours (Google writes a
@@ -176,7 +180,7 @@ interface OccurrenceBase {
    * For exception occurrences only: the Unix timestamp (seconds) of the **original**
    * unmodified occurrence start, taken from the RECURRENCE-ID property. This differs
    * from `start` when the exception has been moved to a different time.
-   * Used by the edit popover to correctly upsert the existing inline exception VEVENT.
+   * Editing the exception upserts its inline VEVENT by this, not by `start`.
    */
   recurrenceIdStart?: number;
   /** True if this event is part of a recurring series (has RRULE/RDATE) */
@@ -207,6 +211,16 @@ export type EventOccurrence = AllDayOccurrence | TimedOccurrence;
 /** Cancelled, or declined by us: either way it's off our calendar, so both draw alike. */
 export function isOffCalendar(e: EventOccurrence): boolean {
   return e.isCancelled || !!e.isDeclined;
+}
+
+/** The class each view draws an event's answers with; off calendar beats unanswered beats Maybe. */
+export function eventAppearance(
+  e: EventOccurrence
+): 'cancelled' | 'awaiting-response' | 'pending' | null {
+  if (isOffCalendar(e)) return 'cancelled';
+  if (e.isAwaitingMyResponse) return 'awaiting-response';
+  if (e.isPending || e.hasRequiredDecline) return 'pending';
+  return null;
 }
 
 // Minimal type for focusing/highlighting an event on the calendar
@@ -259,7 +273,7 @@ type CalendarExpansionInputs = Pick<
  * Google rewrites ORGANIZER on a secondary calendar to the calendar's own id, so a meeting
  * organized by the calendar it sits on is ours when the calendar is.
  */
-function calendarExpansionInputs(): Rx.Observable<CalendarExpansionInputs> {
+export function calendarExpansionInputs(): Rx.Observable<CalendarExpansionInputs> {
   return Rx.Observable.fromQuery(DatabaseStore.findAll<Calendar>(Calendar))
     .map((cals: Calendar[]) => ({
       ownCalendarAddresses: ownCalendarAddresses(cals),
@@ -278,22 +292,28 @@ function normalizeEmail(email: string): string {
   return email.replace(/^mailto:/i, '');
 }
 
+/** Every stored event (masters and exceptions) in the range, on calendars that aren't hidden. */
+export function eventsInRangeQuery(
+  startUnix: number,
+  endUnix: number,
+  disabledCalendars?: string[]
+) {
+  let matcher: AndCompositeMatcher | OrCompositeMatcher = CalendarUtils.eventsInRangeMatcher(
+    startUnix,
+    endUnix
+  );
+  if (disabledCalendars && disabledCalendars.length) {
+    matcher = new Matcher.And([matcher, Event.attributes.calendarId.notIn(disabledCalendars)]);
+  }
+  return DatabaseStore.findAll<Event>(Event).where(matcher);
+}
+
 export class CalendarDataSource {
   observable: Rx.Observable<{ events: EventOccurrence[] }>;
 
   buildObservable({ startUnix, endUnix, disabledCalendars }) {
-    // Query all events (masters and exceptions) that fall in the date range
-    const dateMatcher = CalendarUtils.eventsInRangeMatcher(startUnix, endUnix);
-
-    let matcher: AndCompositeMatcher | OrCompositeMatcher = dateMatcher;
-
-    if (disabledCalendars && disabledCalendars.length) {
-      matcher = new Matcher.And([matcher, Event.attributes.calendarId.notIn(disabledCalendars)]);
-    }
-
-    const query = DatabaseStore.findAll<Event>(Event).where(matcher);
     this.observable = Rx.Observable.combineLatest(
-      Rx.Observable.fromQuery(query),
+      Rx.Observable.fromQuery(eventsInRangeQuery(startUnix, endUnix, disabledCalendars)),
       calendarExpansionInputs(),
       (results: Event[], inputs: CalendarExpansionInputs) => ({
         events: occurrencesForEvents(results, { startUnix, endUnix, ...inputs }),
@@ -376,6 +396,10 @@ function occurrenceFromICS(args: {
     email: normalizeEmail(String(a.getFirstValue() || '')),
     name: a.getFirstParameter('cn') || '',
     partstat: (a.getFirstParameter('partstat') || 'NEEDS-ACTION') as ParticipationStatus,
+    // RFC 5545 3.2.16: a missing ROLE means a required participant
+    role: String(
+      a.getFirstParameter('role') || 'REQ-PARTICIPANT'
+    ).toUpperCase() as ICSParticipant['role'],
   }));
 
   // "Me" is the account this event belongs to, not any connected account: an invitation from
@@ -394,10 +418,24 @@ function occurrenceFromICS(args: {
     ? normalizeEmail(CalendarUtils.emailFromParticipantURI(String(item.organizer)) || '')
     : '';
   const calendarOwnAddress = ownCalendarAddresses.get(event.calendarId);
-  const iAmOrganizer =
-    !!organizerEmail &&
-    (isThisAccount(organizerEmail) ||
-      (!!calendarOwnAddress && Utils.emailIsEquivalent(organizerEmail, calendarOwnAddress)));
+  const isOurAddress = (email: string) =>
+    isThisAccount(email) ||
+    (!!calendarOwnAddress && Utils.emailIsEquivalent(email, calendarOwnAddress));
+  const iAmOrganizer = !!organizerEmail && isOurAddress(organizerEmail);
+  const isMine = !organizerEmail || iAmOrganizer;
+
+  const hasRequiredDecline =
+    isMine &&
+    attendees.some((a, i) => {
+      const cutype = String(item.attendees[i].getFirstParameter('cutype') || '').toUpperCase();
+      return (
+        a.partstat.toUpperCase() === 'DECLINED' &&
+        (a.role === 'REQ-PARTICIPANT' || a.role === 'CHAIR') &&
+        cutype !== 'ROOM' &&
+        cutype !== 'RESOURCE' &&
+        !isOurAddress(a.email)
+      );
+    });
 
   const isAllDay = !!startTime.isDate;
   const startDate = isAllDay
@@ -423,7 +461,8 @@ function occurrenceFromICS(args: {
     isPending: status === 'TENTATIVE' || myPartstat === 'TENTATIVE',
     isAwaitingMyResponse,
     isDeclined: myPartstat === 'DECLINED',
-    isMine: !organizerEmail || iAmOrganizer,
+    hasRequiredDecline,
+    isMine,
     isFree: item.component?.getFirstPropertyValue('transp') === 'TRANSPARENT',
     isException: args.isException ?? !!rid,
     recurrenceIdStart: rid ? (rid as any).toJSDate().getTime() / 1000 : undefined,
@@ -737,24 +776,49 @@ export function occurrenceForRecurrenceId(
   events: Event[],
   recurrenceIdStart: number
 ): EventOccurrence | undefined {
-  const unix = (time: ICALTime) => time.toJSDate().getTime() / 1000;
   const master = events.find((e) => !e.recurrenceId) || events[0];
-  let start = recurrenceIdStart;
-  try {
-    for (const vevent of CalendarUtils.parseICSString(master.ics).root.getAllSubcomponents(
-      'vevent'
-    )) {
-      const rid = vevent.getFirstPropertyValue('recurrence-id') as ICALTime | null;
-      if (rid && unix(rid) === recurrenceIdStart) {
-        start = unix(vevent.getFirstPropertyValue('dtstart') as ICALTime);
-      }
-    }
-  } catch (err) {
-    // No rows, or a calendar object that won't parse. occurrencesForEvents handles both.
-  }
+  const start =
+    inlineExceptions(master).find((e) => e.slot === recurrenceIdStart)?.start ?? recurrenceIdStart;
   return occurrencesForEvents(events, { startUnix: start, endUnix: start + 86400 }).find(
     (o) => occurrenceSlot(o) === recurrenceIdStart
   );
+}
+
+/** The moved occurrences a series' own calendar object holds: each one's slot and its start. */
+function inlineExceptions(master: Event | undefined): { slot: number; start: number }[] {
+  const unix = (time: ICALTime) => time.toJSDate().getTime() / 1000;
+  try {
+    return CalendarUtils.parseICSString(master.ics)
+      .root.getAllSubcomponents('vevent')
+      .flatMap((vevent) => {
+        const rid = vevent.getFirstPropertyValue('recurrence-id') as ICALTime | null;
+        const dtstart = vevent.getFirstPropertyValue('dtstart') as ICALTime;
+        return rid ? [{ slot: unix(rid), start: unix(dtstart) }] : [];
+      });
+  } catch (err) {
+    // No rows, or a calendar object that won't parse. occurrencesForEvents handles both.
+    return [];
+  }
+}
+
+/**
+ * The occurrence of `row` an occurrence id names. An occurrence moved in from a later slot is
+ * reached only from that slot, since the expander stops at the first regular occurrence past
+ * the range.
+ */
+export function occurrenceForId(row: Event, id: string): EventOccurrence | undefined {
+  const { start } = CalendarUtils.parseOccurrenceId(id);
+  if (start === null || row.isRecurrenceException()) {
+    // A one-off event, or an exception stored as its own row, has one occurrence.
+    const all = occurrencesForEvents([row], {
+      startUnix: row.recurrenceStart - 86400,
+      endUnix: row.recurrenceEnd + 86400,
+    });
+    return all.length === 1 ? all[0] : undefined;
+  }
+  const near = occurrencesForEvents([row], { startUnix: start - 86400, endUnix: start + 86400 });
+  const moved = inlineExceptions(row).find((e) => e.start === start);
+  return near.find((o) => o.id === id) ?? (moved && occurrenceForRecurrenceId([row], moved.slot));
 }
 
 /**
@@ -802,6 +866,16 @@ export interface EventRef {
   /** Picks one copy when the account holds the event on several calendars. */
   calendarId?: string;
   recurrenceIdStart?: number;
+}
+
+/** The EventRef that opens `occurrence`, which `row` stores. */
+export function eventRefFor(occurrence: EventOccurrence, row: Event): EventRef {
+  return {
+    icsuid: row.icsuid,
+    accountId: row.accountId,
+    calendarId: row.calendarId,
+    recurrenceIdStart: occurrence.isRecurring ? occurrenceSlot(occurrence) : undefined,
+  };
 }
 
 /** The occurrence `focusedEventInfoForEvents` picks for an event named by UID. */

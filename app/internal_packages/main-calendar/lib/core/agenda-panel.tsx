@@ -1,9 +1,8 @@
 import React from 'react';
 import moment from 'moment-timezone';
-import { RetinaImg, ScrollRegion, withSmallMeridiem } from 'mailspring-component-kit';
-import { localized, Actions, CalendarDate, CalendarDateUtils, DateUtils } from 'mailspring-exports';
+import { ScrollRegion, SVGIcons, withSmallMeridiem } from 'mailspring-component-kit';
+import { localized, CalendarDate, CalendarDateUtils, DateUtils } from 'mailspring-exports';
 import { MailspringCalendarViewProps } from './mailspring-calendar';
-import { CalendarEventPopover } from './calendar-event-popover';
 import {
   EventOccurrence,
   EventRangeSubscription,
@@ -12,6 +11,7 @@ import {
   occurrenceStartUnix,
   isEventSelected,
   isOffCalendar,
+  eventAppearance,
 } from './calendar-data-source';
 import {
   calcEventColors,
@@ -25,7 +25,7 @@ const DAYS_IN_PANEL = 14;
 
 export type AgendaPanelProps = Pick<
   MailspringCalendarViewProps,
-  'dataSource' | 'disabledCalendars' | 'selectedEvents' | 'onEventClick' | 'isCalendarReadOnly'
+  'dataSource' | 'disabledCalendars' | 'selectedEvents' | 'onEventClick'
 > & {
   onEventDoubleClick?: (event: EventOccurrence) => void;
   onNewEvent?: (button: HTMLElement) => void;
@@ -130,46 +130,14 @@ export class AgendaPanel extends React.Component<AgendaPanelProps, AgendaPanelSt
     );
   }
 
-  /**
-   * Open the event popover anchored to the actual clicked element, rather than
-   * relying on the parent's getElementById lookup which would fail for
-   * multi-day events rendered with day-unique DOM ids.
-   */
-  _onAgendaEventDoubleClick = (e: React.MouseEvent, event: EventOccurrence) => {
-    if (this.props.onEventDoubleClick) {
-      this.props.onEventDoubleClick(event);
-      return;
-    }
-    const eventEl = e.currentTarget as HTMLElement;
-    Actions.openPopover(
-      <CalendarEventPopover
-        event={event}
-        isCalendarReadOnly={this.props.isCalendarReadOnly(event.calendarId)}
-      />,
-      {
-        originRect: eventEl.getBoundingClientRect(),
-        direction: 'left',
-        fallbackDirection: 'right',
-        closeOnAppBlur: false,
-      }
-    );
-  };
-
   _renderEvent(event: EventOccurrence, dayKey: string, time = this._renderEventTime(event)) {
     const colors = calcEventColors(event.calendarId);
     const isSelected = isEventSelected(this.props.selectedEvents, event);
 
     // Use a day-unique id/key so multi-day events don't produce duplicate DOM ids
     const uniqueId = `${event.id}-${dayKey}`;
-    const isStruck = isOffCalendar(event);
 
-    const className = [
-      'agenda-event',
-      isSelected && 'selected',
-      isStruck && 'cancelled',
-      !isStruck && event.isPending && 'pending',
-      !isStruck && event.isAwaitingMyResponse && 'awaiting-response',
-    ]
+    const className = ['agenda-event', isSelected && 'selected', eventAppearance(event)]
       .filter(Boolean)
       .join(' ');
 
@@ -180,13 +148,13 @@ export class AgendaPanel extends React.Component<AgendaPanelProps, AgendaPanelSt
         className={className}
         style={{ '--event-band-color': colors.band } as React.CSSProperties}
         onClick={(e) => this.props.onEventClick(e, event)}
-        onDoubleClick={(e) => this._onAgendaEventDoubleClick(e, event)}
+        onDoubleClick={() => this.props.onEventDoubleClick?.(event)}
         tabIndex={0}
       >
         <div className="agenda-event-color-bar" />
         <div className="agenda-event-details">
           <div className="agenda-event-title">
-            {isStruck ? (
+            {isOffCalendar(event) ? (
               <s>{event.title || localized('(No title)')}</s>
             ) : (
               event.title || localized('(No title)')
@@ -237,7 +205,7 @@ export class AgendaPanel extends React.Component<AgendaPanelProps, AgendaPanelSt
                 this.props.onNewEvent(e.currentTarget);
               }}
             >
-              <RetinaImg name="toolbar-compose.png" mode={RetinaImg.Mode.ContentIsMask} />
+              <SVGIcons.CalendarPlus strokeWidth={1.5} />
             </button>
           </div>
         )}

@@ -27,7 +27,7 @@
 @less-highlight: #fafafa; //lightest-gray
 @less-divider: #dddddd; //lighter-gray
 @less-top-inset: calc(3em + 24px); // where the columns start, under the floating toolbar
-@less-side-inset: 2em; // the thread list's sides, which the mail search lines up with
+@less-side-inset: 2em; // the thread list's sides
 @minimize: #fbd852; //yellow
 @maximize: #8dd07d; //green
 @close: #ff5f56; //red
@@ -50,6 +50,11 @@
 .column-DraftList {
   padding: @less-top-inset 0 2em 2em;
   background: @less-background;
+}
+
+// Its first row is centred on the first rail item, as the account sidebar's heading is.
+.preferences-sidebar {
+  padding-top: calc(@less-top-inset + 2.5px);
 }
 
 // Message List padding
@@ -110,6 +115,9 @@
   .btn-ghost:not([aria-pressed='true']) img.content-mask {
     background-color: @less-text;
   }
+  .item-compose svg {
+    color: @less-text;
+  }
 }
 
 //====================================================
@@ -139,13 +147,6 @@
   border: none;
   height: 0;
   min-height: 0;
-  .selection-bar .absolute {
-    position: absolute;
-    left: 0;
-    right: 0;
-    border-left: none;
-    border-right: none;
-  }
 }
 
 // A pushed sheet's toolbar (an open thread in list mode, Preferences) floats over the root
@@ -254,8 +255,8 @@
     .agenda-day-header {
       color: @sidebar-text;
     }
-    .agenda-new-event .btn-ghost img.content-mask {
-      background-color: @less-text;
+    .agenda-new-event .btn-ghost svg {
+      color: @less-text;
     }
   }
   .month-view {
@@ -381,7 +382,8 @@ mailspring-workspace {
 
 // Account sidebar label controls
 .account-sidebar .item,
-.contacts-perspective-list .item {
+.contacts-perspective-list .item,
+.preferences-sidebar .item {
   color: @sidebar-text;
   font-size: 14px;
   font-weight: 400;
@@ -392,7 +394,8 @@ mailspring-workspace {
 // Account sidebar headings overrides
 .account-sidebar .heading,
 .calendar-source-list .heading,
-.contacts-perspective-list .heading {
+.contacts-perspective-list .heading,
+.preferences-sidebar .heading {
   font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 2px;
@@ -409,7 +412,8 @@ mailspring-workspace {
 
 // Account sidebar selected label overrides
 .account-sidebar,
-.contacts-perspective-list {
+.contacts-perspective-list,
+.preferences-sidebar {
   // Fix padding jump
   .item .name {
     padding-left: 0;
@@ -436,7 +440,8 @@ mailspring-workspace {
 }
 
 // Remove default nylas icon images
-.outline-view .item .icon img {
+.outline-view .item .icon img,
+.preferences-sidebar .item .icon {
   display: none;
 }
 
@@ -705,14 +710,13 @@ body.is-blurred .thread-list.handler-split .list-item.selected {
 //  Preferences
 //====================================================
 
-// Extra padding and color adjust needed for preferences top panel
-.preferences-wrap .container-preference-tabs .preferences-tabs {
-  padding-top: 40px;
+.preferences-wrap .preferences-content {
   background-color: @less-background;
 }
 
-// Padding for bottom of preferences panel
+// The content starts under the floating toolbar, level with the sidebar's first row.
 .preferences-wrap .preferences-content > .scroll-region-content {
+  padding-top: @less-top-inset;
   padding-bottom: 100px;
 }
 
@@ -751,10 +755,6 @@ input[type='url'] {
     }
   }
 }
-.thread-search-bar {
-  margin-left: @less-side-inset;
-}
-
 // Remove box-shadow on search bar
 body.is-blurred .search-bar .menu .header-container input,
 body.is-blurred .sheet-toolbar-container .btn.btn-toolbar,
