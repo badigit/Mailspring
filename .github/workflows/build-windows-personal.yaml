@@ -73,7 +73,11 @@ jobs:
           submodules: true
       - name: Apply attachment filename fix to the pinned sync engine
         shell: bash
-        run: git -C mailsync apply --index --unidiff-zero ../.github/patches/0001-Decode-RFC-2231-attachment-filenames.patch
+        # Apply Git's original bytes so runner checkout line endings cannot affect the patch.
+        run: |
+          git show HEAD:.github/patches/0001-Decode-RFC-2231-attachment-filenames.patch |
+            git -C mailsync apply --cached --unidiff-zero
+          git -C mailsync checkout-index --force -- Vendor/mailcore2/src/core/rfc822/MCAttachment.cpp Vendor/mailcore2/unittest/unittest.cpp
       - uses: microsoft/setup-msbuild@v3
       - uses: lukka/run-vcpkg@v11
         with:
