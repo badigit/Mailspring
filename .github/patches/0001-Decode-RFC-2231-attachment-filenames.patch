@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: badigit <cryt0r@gmail.com>
+Date: Mon, 7 Dec 2026 08:58:16 +0300
+Subject: [PATCH] Decode RFC 2231 attachment filenames
+
+---
+ .../src/core/rfc822/MCAttachment.cpp          | 113 +++++++++++++++++-
+ Vendor/mailcore2/unittest/unittest.cpp        |  47 +++++++-
+ 2 files changed, 154 insertions(+), 6 deletions(-)
+
+diff --git a/Vendor/mailcore2/src/core/rfc822/MCAttachment.cpp b/Vendor/mailcore2/src/core/rfc822/MCAttachment.cpp
+index c508588..cd4094a 100644
+--- a/Vendor/mailcore2/src/core/rfc822/MCAttachment.cpp
++++ b/Vendor/mailcore2/src/core/rfc822/MCAttachment.cpp
+@@ -14,0 +15,2 @@
++#include <map>
++#include <string>
+@@ -527,0 +530,93 @@ static char * get_content_type_str(struct mailmime_content * content)
++static int hexDigit(char c)
++{
++    if (c >= '0' && c <= '9')
++        return c - '0';
++    if (c >= 'A' && c <= 'F')
++        return c - 'A' + 10;
++    if (c >= 'a' && c <= 'f')
++        return c - 'a' + 10;
++    return -1;
++}
++
++// Decode RFC 2231 parameters before converting charset, since a multibyte
++// character can span continuation sections.
++static String * decodeExtendedFilename(clist * parameters, bool disposition)
++{
++    const char * prefix = disposition ? "filename*" : "name*";
++    size_t prefixLength = strlen(prefix);
++    std::map<unsigned long, std::pair<const char *, bool>> sections;
++    for (clistiter * iter = clist_begin(parameters); iter != NULL; iter = clist_next(iter)) {
++        const mailmime_parameter * param;
++        if (disposition) {
++            const mailmime_disposition_parm * field =
++                static_cast<const mailmime_disposition_parm *>(clist_content(iter));
++            if (field->pa_type != MAILMIME_DISPOSITION_PARM_PARAMETER)
++                continue;
++            param = field->pa_data.pa_parameter;
++        }
++        else {
++            param = static_cast<const mailmime_parameter *>(clist_content(iter));
++        }
++        if (strncasecmp(param->pa_name, prefix, prefixLength) != 0)
++            continue;
++
++        const char * suffix = param->pa_name + prefixLength;
++        const char * end = suffix + strspn(suffix, "0123456789");
++        bool encoded = *suffix == '\0' || strcmp(end, "*") == 0;
++        if (*suffix != '\0' && (end == suffix || (*end != '\0' && !encoded) ||
++                               (*suffix == '0' && end - suffix > 1)))
++            continue;
++
++        unsigned long index = strtoul(suffix, NULL, 10);
++        if (!sections.emplace(index, std::make_pair(param->pa_value, encoded)).second)
++            return NULL;
++    }
++
++    std::string bytes;
++    std::string charset;
++    unsigned long index = 0;
++    for (const auto & section : sections) {
++        if (section.first != index++)
++            return NULL;
++        const char * value = section.second.first;
++        if (!section.second.second) {
++            bytes += value;
++            continue;
++        }
++        if (section.first == 0) {
++            const char * separator = strchr(value, '\'');
++            const char * languageEnd = separator ? strchr(separator + 1, '\'') : NULL;
++            if (languageEnd == NULL)
++                return NULL;
++            charset.assign(value, separator);
++            value = languageEnd + 1;
++        }
++        while (*value != '\0') {
++            if (*value != '%') {
++                bytes += *value++;
++                continue;
++            }
++            int high = hexDigit(value[1]);
++            int low = high >= 0 ? hexDigit(value[2]) : -1;
++            if (high < 0 || low < 0)
++                return NULL;
++            bytes += static_cast<char>((high << 4) | low);
++            value += 3;
++        }
++    }
++    if (bytes.empty())
++        return NULL;
++
++    Data * data = Data::dataWithBytes(bytes.data(), static_cast<unsigned int>(bytes.size()));
++    String * decoded = data->stringWithCharset(charset.empty() ? "utf-8" : charset.c_str());
++    // Reject control characters, including NUL decoded from non-ASCII charsets.
++    if (decoded != NULL) {
++        for (unsigned int i = 0; i < decoded->length(); i++) {
++            auto c = decoded->characterAtIndex(i);
++            if (c < 32 || c == 127)
++                return NULL;
++        }
++    }
++    return decoded;
++}
++
+@@ -571 +666 @@ Attachment * Attachment::attachmentWithSingleMIME(struct mailmime * mime)
+-    ct_parameters = single_fields.fld_content->ct_parameters;
++    ct_parameters = single_fields.fld_content ? single_fields.fld_content->ct_parameters : NULL;
+@@ -573,2 +668,9 @@ Attachment * Attachment::attachmentWithSingleMIME(struct mailmime * mime)
+-    if (filename != NULL) {
+-        result->setFilename(String::stringByDecodingMIMEHeaderValue(filename));
++    String * decodedFilename = NULL;
++    if (single_fields.fld_disposition && single_fields.fld_disposition->dsp_parms) {
++        decodedFilename = decodeExtendedFilename(single_fields.fld_disposition->dsp_parms, true);
++    }
++    if (!decodedFilename && filename && *filename) {
++        decodedFilename = String::stringByDecodingMIMEHeaderValue(filename);
++    }
++    if (!decodedFilename && ct_parameters) {
++        decodedFilename = decodeExtendedFilename(ct_parameters, false);
+@@ -576,2 +678,2 @@ Attachment * Attachment::attachmentWithSingleMIME(struct mailmime * mime)
+-    else if (name != NULL) {
+-        result->setFilename(String::stringByDecodingMIMEHeaderValue(name));
++    if (!decodedFilename && name) {
++        decodedFilename = String::stringByDecodingMIMEHeaderValue(name);
+@@ -578,0 +681 @@ Attachment * Attachment::attachmentWithSingleMIME(struct mailmime * mime)
++    result->setFilename(decodedFilename);
+diff --git a/Vendor/mailcore2/unittest/unittest.cpp b/Vendor/mailcore2/unittest/unittest.cpp
+index 8db7cc0..14d056a 100644
+--- a/Vendor/mailcore2/unittest/unittest.cpp
++++ b/Vendor/mailcore2/unittest/unittest.cpp
+@@ -335,0 +336,44 @@ static void testMUTF7(void)
++static void testAttachmentFilenames()
++{
++    const struct {
++        const char * typeParameters;
++        const char * dispositionParameters;
++        const char * expected;
++    } cases[] = {
++        {"", ";\r\n\tfilename*2=.xlsx; filename*1*=%A2+2026; FILENAME*0*=utf-8''%D0",
++         "\xD0\xA2+2026.xlsx"},
++        {"; name*=iso-8859-1'fr'caf%E9.xlsx", "", "caf\xC3\xA9.xlsx"},
++        {"", "; filename*1=.xlsx; filename*0=report", "report.xlsx"},
++        {"", "; filename*0*=utf-8''part; filename*2=.xlsx; filename=fallback.xlsx",
++         "fallback.xlsx"},
++        {"", "; filename*=utf-8''bad%0; filename=fallback.xlsx", "fallback.xlsx"},
++        {"", "; filename*=utf-8''bad%00name; filename=fallback.xlsx", "fallback.xlsx"},
++        {"; name=\"old.xlsx\"", "; filename=\"report.xlsx\"", "report.xlsx"},
++        {"", "", NULL},
++    };
++
++    for (const auto & item : cases) {
++        String * message = String::stringWithUTF8Format(
++            "MIME-Version: 1.0\r\n"
++            "Content-Type: multipart/mixed; boundary=test\r\n\r\n"
++            "--test\r\nContent-Type: text/plain\r\n\r\nBody\r\n"
++            "--test\r\nContent-Type: application/octet-stream%s\r\n"
++            "Content-Disposition: attachment%s\r\n\r\nData\r\n--test--\r\n",
++            item.typeParameters, item.dispositionParameters);
++        MessageParser * parser = MessageParser::messageParserWithData(message->dataUsingEncoding("utf-8"));
++        Array * attachments = parser->attachments();
++        if (attachments->count() == 1) {
++            auto * attachment = static_cast<AbstractPart *>(attachments->objectAtIndex(0));
++            String * filename = attachment->filename();
++            if ((!filename && !item.expected) ||
++                (filename && item.expected && strcmp(filename->UTF8Characters(), item.expected) == 0)) {
++                global_success++;
++                continue;
++            }
++        }
++        fprintf(stderr, "Unexpected attachment filename for %s %s\n",
++                item.typeParameters, item.dispositionParameters);
++        global_failure++;
++    }
++}
++
+@@ -357,0 +402 @@ int main(int argc, char ** argv)
++    testAttachmentFilenames();
+@@ -368 +413 @@ int main(int argc, char ** argv)
+-}
+\ No newline at end of file
++}

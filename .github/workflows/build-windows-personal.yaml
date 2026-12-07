@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - 'fix/composer-*'
+      - 'build/windows-attachment-filenames'
 
 permissions:
   contents: read
@@ -59,10 +60,53 @@ jobs:
         timeout-minutes: 20
 
   build:
-    needs: test
     runs-on: windows-2022
+    timeout-minutes: 80
+    env:
+      VCPKG_DEFAULT_TRIPLET: x86-windows
+      VCPKG_DEFAULT_HOST_TRIPLET: x86-windows
+      VCPKG_OVERLAY_PORTS: ${{ github.workspace }}/mailsync/vcpkg-overlay-ports
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg-binary-cache,readwrite
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Apply attachment filename fix to the pinned sync engine
+        shell: bash
+        run: git -C mailsync apply --index --unidiff-zero ../.github/patches/0001-Decode-RFC-2231-attachment-filenames.patch
+      - uses: microsoft/setup-msbuild@v3
+      - uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: '84bab45d415d22042bd0b9081aea57f362da3f35'
+          runVcpkgInstall: false
+          doNotCache: true
+          vcpkgJsonGlob: '**/mailsync/vcpkg.json'
+      - uses: actions/cache@v6
+        with:
+          path: vcpkg-binary-cache
+          key: personal-windows-vcpkg-${{ hashFiles('mailsync/vcpkg*.json', 'mailsync/vcpkg-overlay-ports/**') }}
+      - name: Build patched Mailspring Sync
+        shell: pwsh
+        working-directory: mailsync/Windows
+        run: |
+          New-Item -ItemType Directory -Path "$env:GITHUB_WORKSPACE/vcpkg-binary-cache" -Force | Out-Null
+          vcpkg integrate install
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          msbuild.exe mailsync.sln /p:Configuration=Release /p:Platform=Win32 /p:VcpkgEnableManifest=true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Stage the native engine and its runtime dependencies
+        shell: pwsh
+        run: |
+          $native = 'mailsync/Windows/Release'
+          foreach ($name in 'mailsync.exe', 'mailcore2.dll', 'libetpan.dll', 'libsasl.dll', 'icuuc78.dll', 'zlib1.dll') {
+            if ((Get-Item "$native/$name" -ErrorAction Stop).Length -lt 1024) {
+              throw "Missing or incomplete native build output $name"
+            }
+          }
+          Copy-Item "$native/mailsync.exe", "$native/*.dll", "$native/icu-tzdata" -Destination app -Recurse
+          Copy-Item "$native/zlib1.dll" app/zlib.dll
+          $sasl = 'mailsync/vcpkg_installed/x86-windows/x86-windows/bin/sasl2'
+          if (Test-Path $sasl) { Copy-Item "$sasl/sasl*.dll" -Destination app }
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -72,6 +116,17 @@ jobs:
       - run: npm run build
         env:
           DEBUG: electron-packager
+      - name: Verify packaged sync engine and filename fix
+        shell: pwsh
+        run: |
+          $app = 'app/dist/mailspring-win32-x64'
+          $native = "$app/resources/app.asar.unpacked"
+          if ((Get-Item "$app/mailspring.exe" -ErrorAction Stop).Length -lt 1MB) { throw 'Missing Mailspring application' }
+          foreach ($name in 'mailsync.exe', 'mailcore2.dll') {
+            $compiled = (Get-FileHash "mailsync/Windows/Release/$name").Hash
+            $packaged = (Get-FileHash "$native/$name").Hash
+            if (!$compiled -or $compiled -ne $packaged) { throw "Packaged $name differs from the patched build" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: mailspring-windows-unsigned
