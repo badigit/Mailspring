@@ -89,6 +89,8 @@ jobs:
         with:
           path: vcpkg-binary-cache
           key: personal-windows-vcpkg-${{ hashFiles('mailsync/vcpkg*.json', 'mailsync/vcpkg-overlay-ports/**') }}
+      - name: Install the VC2010 runtime used by Mailspring Sync
+        run: choco install -y vcredist2010
       - name: Build patched Mailspring Sync
         shell: pwsh
         working-directory: mailsync/Windows
@@ -111,6 +113,12 @@ jobs:
           Copy-Item "$native/zlib1.dll" app/zlib.dll
           $sasl = 'mailsync/vcpkg_installed/x86-windows/x86-windows/bin/sasl2'
           if (Test-Path $sasl) { Copy-Item "$sasl/sasl*.dll" -Destination app }
+          # Keep the same bundled 32-bit runtime as the upstream Windows build.
+          foreach ($name in 'msvcr100.dll', 'msvcp100.dll', 'msvcr120.dll', 'msvcp120.dll', 'msvcp140.dll', 'vcruntime140.dll') {
+            Copy-Item "$env:WINDIR/SysWOW64/$name" -Destination app
+          }
+          $ucrt = "${env:ProgramFiles(x86)}/Windows Kits/10/Redist/ucrt/DLLs/x86"
+          if (Test-Path $ucrt) { Copy-Item "$ucrt/*.dll" -Destination app }
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
